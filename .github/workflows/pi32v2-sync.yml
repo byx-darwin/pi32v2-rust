@@ -30,7 +30,7 @@ jobs:
       version: ${{ steps.sync.outputs.version }}
       branch: ${{ steps.sync.outputs.branch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           sparse-checkout: .github/pi32v2
           persist-credentials: false
@@ -51,7 +51,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       CANDIDATE: ${{ needs.prepare.outputs.candidate }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ needs.prepare.outputs.candidate }}
           path: rust
@@ -66,7 +66,7 @@ jobs:
             abort "Invalid LLVM release" unless /\Api32v2-\d+\.\d+\.\d+-\d+\z/.match?(tag)
             puts "tag=#{tag}"
           ' rust/.github/workflows/pi32v2-release.yml >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: jvitkauskas/pi32v2-llvm
           ref: ${{ steps.pin.outputs.tag }}
@@ -113,7 +113,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.sha }}
           sparse-checkout: .github/pi32v2
