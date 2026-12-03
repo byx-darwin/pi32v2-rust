@@ -1,0 +1,134 @@
+name: Sync community port and Rust stable
+run-name: Sync pi32v2 with community and Rust stable
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+    inputs:
+      verify_current:
+        description: Build and test the current compiler even when both sources are already included
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: fork-pi32v2-sync
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'byx-darwin/pi32v2-rust' && github.ref == 'refs/heads/pi32v2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      base: ${{ steps.sync.outputs.base }}
+      candidate: ${{ steps.sync.outputs.candidate }}
+      version: ${{ steps.sync.outputs.version }}
+      branch: ${{ steps.sync.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/pi32v2
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s .github/pi32v2 -p test_sync.py
+      - id: sync
+        env:
+          GH_TOKEN: ${{ secrets.PI32V2_SYNC_TOKEN || github.token }}
+        run: python3 .github/pi32v2/sync.py prepare
+
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.branch != '' || inputs.verify_current
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.candidate }}
+          path: rust
+          persist-credentials: false
+      - name: Check source and identify its LLVM release
+        id: pin
+        run: |
+          test "$(git -C rust rev-parse HEAD)" = "$CANDIDATE"
+          test "$(cat rust/src/version)" = "$VERSION"
+          ruby -ryaml -e '
+            tag = YAML.safe_load(File.read(ARGV.fetch(0))).fetch("env").fetch("PI32V2_LLVM_RELEASE")
+            abort "Invalid LLVM release" unless /\Api32v2-\d+\.\d+\.\d+-\d+\z/.match?(tag)
+            puts "tag=#{tag}"
+          ' rust/.github/workflows/pi32v2-release.yml >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: jvitkauskas/pi32v2-llvm
+          ref: ${{ steps.pin.outputs.tag }}
+          path: llvm-project
+          sparse-checkout: |
+            cmake
+            llvm
+            third-party
+            libc
+          persist-credentials: false
+      - name: Verify and unpack the matching linker and runtime
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LLVM_TAG: ${{ steps.pin.outputs.tag }}
+        run: |
+          name="pi32v2-llvm-${LLVM_TAG#pi32v2-}-linux-x64"
+          gh release download "$LLVM_TAG" -R jvitkauskas/pi32v2-llvm -p "$name.tar.xz" -p SHA256SUMS
+          awk -v asset="$name.tar.xz" '$2 == asset {print}' SHA256SUMS | sha256sum -c -
+          tar xf "$name.tar.xz"
+          test -x "$name/bin/ld.lld"
+          echo "LLVM_TOOLS=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
+      - name: Build compiler, link R3 smoke programs, and run port tests
+        env:
+          LLVM_TAG: ${{ steps.pin.outputs.tag }}
+        run: |
+          if ! command -v ninja >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y ninja-build
+          fi
+          python3 rust/.github/pi32v2/package.py --src rust --llvm llvm-project \
+            --build "$RUNNER_TEMP/build" --out "$RUNNER_TEMP/out" --version "$VERSION-sync" \
+            --llvm-release "$LLVM_TAG" --toolchain "$LLVM_TOOLS" --tests
+          rustc="$RUNNER_TEMP/out/pi32v2-rust-$VERSION-sync-linux-x64/bin/rustc"
+          "$rustc" -vV | tee "$RUNNER_TEMP/rust-version"
+          awk -v v="$VERSION" '$1 == "release:" && ($2 == v || index($2, v "-") == 1) {ok=1} END {exit !ok}' "$RUNNER_TEMP/rust-version"
+          "$rustc" --print target-list | grep -Fx pi32v2-unknown-none
+          echo "Rust $VERSION · $LLVM_TAG · tested commit \`$CANDIDATE\`" >> "$GITHUB_STEP_SUMMARY"
+
+  finalize:
+    needs: [prepare, verify]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.branch != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/pi32v2
+          persist-credentials: false
+      - name: Fast-forward the default branch to the tested commit
+        if: needs.verify.result == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.PI32V2_SYNC_TOKEN || github.token }}
+          BASE_SHA: ${{ needs.prepare.outputs.base }}
+          TESTED_SHA: ${{ needs.prepare.outputs.candidate }}
+        run: python3 .github/pi32v2/sync.py promote
+
+      - name: Remove this run's temporary branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.PI32V2_SYNC_TOKEN || github.token }}
+          SCRATCH_BRANCH: ${{ needs.prepare.outputs.branch }}
+        run: python3 .github/pi32v2/sync.py clean
